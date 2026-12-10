@@ -365,6 +365,12 @@ export class Slack {
     };
   }
 
+  /** The email on a Slack user's profile, when the workspace shares it. */
+  async userEmail(user: string) {
+    const info = await this.user(user);
+    return typeof info?.profile?.email === "string" ? info.profile.email : undefined;
+  }
+
   async members(channel: string, limit = 50) {
     const result = await apiLog.track(
       "conversations.members",
