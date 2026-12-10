@@ -1,4 +1,5 @@
 import { config } from "./config.js";
+import { searchPile } from "./pile.js";
 import {
   addReaction,
   isConversationId,
@@ -32,7 +33,7 @@ const MAX_TOOL_ROUNDS = 10;
 const HUDDLE_TOOLS = new Set(["huddle_status", "join_huddle", "leave_huddle", "speak_in_huddle", "mute_huddle_participant"]);
 const MAX_CLASSIFIER_ROUNDS = 4;
 /** Tools that only read; consecutive calls to them in one round run concurrently. */
-const READ_ONLY_TOOLS = new Set(["view_image", "get_channel_history", "get_thread_replies", "search_slack_messages", "get_channel_info", "get_user_info", "get_channel_members", "get_user_profile", "list_user_groups", "search_memory"]);
+const READ_ONLY_TOOLS = new Set(["view_image", "get_channel_history", "get_thread_replies", "search_slack_messages", "get_channel_info", "get_user_info", "get_channel_members", "get_user_profile", "list_user_groups", "search_memory", "pile_search"]);
 
 type ContextMessage = { authorId?: string; text?: string };
 
@@ -370,7 +371,22 @@ const terminalTools = [{
   },
 }];
 
-const baseTools = [...readTools, {
+const pileTool = {
+  type: "function",
+  function: {
+    name: "pile_search",
+    description: "Search the Pile, Southbag's central customer-data system: Kevin's dossier on a person, with their narrative, known facts, stats, flags, identities, associates and topic records. Use whenever a question is about a specific person, their activity, habits, spending, listening, code, or relationships across Southbag apps, or when someone asks what Kevin has on file. The file is Kevin's to quote: it records what people said and did, and Kevin answers from it plainly, verbatim when that serves.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "A person's name, username, email, Slack ID, or any identifier that might be on file" },
+      },
+      required: ["query"],
+    },
+  },
+};
+
+const baseTools = [...readTools, pileTool, {
   type: "function",
   function: {
     name: "search_memory",
@@ -1032,6 +1048,7 @@ export class KevinAgent {
       if (name === "get_user_profile") return JSON.stringify(await this.slack.userProfile(args.user));
       if (name === "list_user_groups") return JSON.stringify(await this.slack.userGroups(args.include_users === true));
       if (name === "search_memory") return JSON.stringify(await this.recall.search(String(args.query ?? ""), args.limit, context.focus));
+      if (name === "pile_search") return await searchPile(String(args.query ?? ""));
       if (name === "delete_memory" && allowMemory && context.manager) return JSON.stringify(await this.memory.delete(args.id));
       if (name === "set_channel_auto_mode" && allowMemory) {
         return JSON.stringify(await setChannelAutoMode((channel) => this.slack.channelManagers(channel), this.channelModes, message?.user, args.channel, args.enabled));

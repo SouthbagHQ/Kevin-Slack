@@ -42,6 +42,9 @@ export const config = {
   kevinChannelJitterMinutes: Number(process.env.KEVIN_CHANNEL_JITTER_MINUTES ?? 40),
   kevinChannelUserGroup: process.env.KEVIN_CHANNEL_USER_GROUP?.trim() || undefined,
   kevinChannelTimezone: process.env.KEVIN_CHANNEL_TIMEZONE?.trim() || undefined,
+  /** The Pile: Southbag's central customer-data system. Search is optional; unset disables pile_search. */
+  pileUrl: process.env.PILE_URL?.trim().replace(/\/$/, "") || undefined,
+  pileSearchToken: process.env.PILE_SEARCH_TOKEN?.trim() || undefined,
   logLevel: process.env.LOG_LEVEL ?? "info",
   logFormat: process.env.LOG_FORMAT ?? "text",
   replyModel: process.env.REPLY_MODEL?.trim() || "google/gemini-3.8-flash",
