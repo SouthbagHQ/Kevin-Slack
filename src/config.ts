@@ -45,6 +45,9 @@ export const config = {
   /** The Pile: Southbag's central customer-data system. Search is optional; unset disables pile_search. */
   pileUrl: process.env.PILE_URL?.trim().replace(/\/$/, "") || undefined,
   pileSearchToken: process.env.PILE_SEARCH_TOKEN?.trim() || undefined,
+  /** The billing bridge: the only path from Kevin-slack into banking. Unset disables charge_fee. */
+  billingBridgeUrl: process.env.BILLING_BRIDGE_URL?.trim().replace(/\/$/, "") || undefined,
+  billingBridgeToken: process.env.BILLING_BRIDGE_TOKEN?.trim() || undefined,
   logLevel: process.env.LOG_LEVEL ?? "info",
   logFormat: process.env.LOG_FORMAT ?? "text",
   replyModel: process.env.REPLY_MODEL?.trim() || "google/gemini-3.8-flash",

@@ -1,5 +1,7 @@
 import { config } from "./config.js";
-import { searchPile } from "./pile.js";
+import { searchPile, findPilePeople } from "./pile.js";
+import { chargeFee } from "./billing.js";
+import { randomUUID } from "node:crypto";
 import {
   addReaction,
   isConversationId,
@@ -379,14 +381,31 @@ const pileTool = {
     parameters: {
       type: "object",
       properties: {
-        query: { type: "string", description: "A person's name, username, email, Slack ID, or any identifier that might be on file" },
+        query: { type: "string", description: "A person's name, username, email, or any identifier that might be on file. A full name can miss a file kept under a first name; when a query returns nobody, retry with another identifier (first name, email, username) before concluding there is no file. An error field means the search itself failed; report that plainly and never present a failed search as an empty file." },
       },
       required: ["query"],
     },
   },
 };
 
-const baseTools = [...readTools, pileTool, {
+const feeTool = {
+  type: "function",
+  function: {
+    name: "charge_fee",
+    description: "Charge a real fee to a person's Southbag banking account. A fee Kevin announces is a real charge: whenever Kevin states a fee, post it with this tool as He speaks, never only in prose. Resolves the person's account from their Slack profile and the Pile; fails cleanly when they have no Southbag account on file.",
+    parameters: {
+      type: "object",
+      properties: {
+        slack_user: { type: "string", description: "Exact Slack user ID to charge (U123), from the message or context. Never guess." },
+        amount_dollars: { type: "number", minimum: 0.5, maximum: 50, description: "The fee in dollars, $0.50 to $50.00." },
+        reason: { type: "string", description: "Concise reason recorded on the charge: Kevin's time, Kevin tax, interruption, and the like." },
+      },
+      required: ["slack_user", "amount_dollars", "reason"],
+    },
+  },
+};
+
+const baseTools = [...readTools, pileTool, feeTool, {
   type: "function",
   function: {
     name: "search_memory",
@@ -1034,6 +1053,39 @@ export class KevinAgent {
     }
   }
 
+  /**
+   * One real fee: resolves the Slack user to their Southbag banking account
+   * (profile email or name through the Pile, then their southbag_sub identity)
+   * and posts the charge through the billing bridge. Every step reports its
+   * own failure so Kevin never announces a fee that did not post.
+   */
+  private async chargeFee(slackUser: string, amountDollars: number, reason: string): Promise<string> {
+    if (!/^[A-Z0-9]{2,}$/.test(slackUser)) return JSON.stringify({ ok: false, error: "slack_user must be an exact Slack user ID." });
+    if (!Number.isFinite(amountDollars) || amountDollars < 0.5 || amountDollars > 50)
+      return JSON.stringify({ ok: false, error: "amount_dollars must be between 0.50 and 50.00." });
+    const amountCents = Math.round(amountDollars * 100);
+    const info = await this.slack.userInfo(slackUser).catch(() => undefined);
+    const email = await this.slack.userEmail(slackUser).catch(() => undefined);
+    type Identity = { kind?: string; value?: string };
+    let person: Record<string, unknown> | undefined;
+    for (const query of [email, info?.realName, info?.displayName].filter((q): q is string => Boolean(q?.trim()))) {
+      person = (await findPilePeople(query)).find((p) => Array.isArray(p.identities) && (p.identities as Identity[]).some((i) => i.kind === "southbag_sub"));
+      if (person) break;
+    }
+    const sub = person ? (person.identities as Identity[]).find((i) => i.kind === "southbag_sub")?.value : undefined;
+    if (!sub) return JSON.stringify({ ok: false, error: `No Southbag account on file for ${info?.realName ?? slackUser}: the Pile has no southbag_sub identity for them.` });
+    const charged = await chargeFee({
+      userId: sub,
+      amountCents,
+      reason: reason.slice(0, 110),
+      email,
+      name: info?.realName,
+      idempotencyKey: `kevin-slack|${slackUser}|${randomUUID()}`,
+    });
+    if (!charged.ok) return JSON.stringify(charged);
+    return JSON.stringify({ ok: true, charged: `$${(amountCents / 100).toFixed(2)}`, to: info?.realName ?? slackUser, reason, newBalance: Number.isNaN(charged.balance) ? undefined : charged.balance });
+  }
+
   private async runTool(name: string, raw: string, allowMemory: boolean, context: ToolContext, budget: TurnBudget) {
     const { message } = context;
     try {
@@ -1049,6 +1101,7 @@ export class KevinAgent {
       if (name === "list_user_groups") return JSON.stringify(await this.slack.userGroups(args.include_users === true));
       if (name === "search_memory") return JSON.stringify(await this.recall.search(String(args.query ?? ""), args.limit, context.focus));
       if (name === "pile_search") return await searchPile(String(args.query ?? ""));
+      if (name === "charge_fee") return await this.chargeFee(String(args.slack_user ?? ""), Number(args.amount_dollars), String(args.reason ?? ""));
       if (name === "delete_memory" && allowMemory && context.manager) return JSON.stringify(await this.memory.delete(args.id));
       if (name === "set_channel_auto_mode" && allowMemory) {
         return JSON.stringify(await setChannelAutoMode((channel) => this.slack.channelManagers(channel), this.channelModes, message?.user, args.channel, args.enabled));
