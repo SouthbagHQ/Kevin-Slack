@@ -28,3 +28,17 @@ export async function searchPile(query: string): Promise<string> {
     return JSON.stringify({ ok: false, error: "Pile search failed; the file room is unreachable." });
   }
 }
+
+/**
+ * The people a Pile search returned, parsed: one dossier per match. An
+ * unreachable Pile reads as nobody, the same as searchPile reports it; callers
+ * that must tell "no file" from "no answer" use searchPile directly.
+ */
+export async function findPilePeople(query: string): Promise<Array<Record<string, unknown>>> {
+  try {
+    const parsed = JSON.parse(await searchPile(query)) as { ok?: boolean; people?: Array<Record<string, unknown>> };
+    return parsed.ok === false ? [] : parsed.people ?? [];
+  } catch {
+    return [];
+  }
+}
