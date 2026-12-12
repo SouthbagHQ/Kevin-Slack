@@ -88,7 +88,7 @@ describe("Slack", () => {
     });
     const list = vi.spyOn(slack.web.pins, "list").mockResolvedValue({ ok: true, items: [{ type: "message", message: { ts: "2.0" } } as never] });
     vi.spyOn(slack.web.pins, "add").mockResolvedValue({ ok: true });
-    vi.spyOn(slack.web.users, "info").mockResolvedValue({ ok: true, user: { name: "bob" } });
+    vi.spyOn(slack.web.users, "info").mockResolvedValue({ ok: true, user: { name: "bob", profile: { pronouns: "" } } });
 
     const history = await slack.history("C123");
     expect(history.map(({ ts, pinned }) => [ts, pinned ?? false])).toEqual([["3.0", true], ["2.0", true], ["1.0", false]]);
@@ -104,7 +104,7 @@ describe("Slack", () => {
     const slack = new Slack("token", "cookie");
     vi.spyOn(slack.web.conversations, "history").mockResolvedValue({ ok: true, messages: [{ ts: "1.0", user: "U1", text: "hi" }] });
     vi.spyOn(slack.web.pins, "list").mockRejectedValue(new Error("missing_scope"));
-    vi.spyOn(slack.web.users, "info").mockResolvedValue({ ok: true, user: { name: "bob" } });
+    vi.spyOn(slack.web.users, "info").mockResolvedValue({ ok: true, user: { name: "bob", profile: { pronouns: "" } } });
     const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
     try {
       expect(await slack.history("C123")).toMatchObject([{ ts: "1.0", text: "hi" }]);
@@ -137,6 +137,46 @@ describe("Slack", () => {
     const command = JSON.stringify({ v: 1, query: "__init__ **live** @here", pad: "x".repeat(3_000) });
     await slack.postVerbatim("D1", command);
     expect(postMessage).toHaveBeenLastCalledWith({ channel: "D1", text: command, unfurl_links: false, unfurl_media: false });
+  });
+
+  it("includes self-described pronouns in sender profiles and channel and thread history", async () => {
+    const slack = new Slack("token", "cookie");
+    const info = vi.spyOn(slack.web.users, "info").mockImplementation(async ({ user }) => {
+      if (user === "U3") throw new Error("profile unavailable");
+      return { ok: true, user: { id: user, profile: { display_name: user, pronouns: user === "U1" ? "  they/she  " : "  " } } };
+    });
+    vi.spyOn(slack.web.users.profile, "get").mockRejectedValue(new Error("profile unavailable"));
+    const messages = ["U1", "U2", "U3"].map((user, index) => ({ user, ts: `${index}.0`, text: "hi" }));
+    vi.spyOn(slack.web.conversations, "history").mockResolvedValue({ ok: true, messages });
+    vi.spyOn(slack.web.conversations, "replies").mockResolvedValue({ ok: true, messages });
+    vi.spyOn(slack.web.pins, "list").mockResolvedValue({ ok: true, items: [] });
+    expect(await slack.userInfo("U1")).toMatchObject({ pronouns: "they/she" });
+    for (const history of [await slack.history("D1"), await slack.replies("C1", "0.0")]) {
+      expect(history[0]).toMatchObject({ authorId: "U1", author: "U1", authorPronouns: "they/she" });
+      expect(history[1]).not.toHaveProperty("authorPronouns");
+      expect(history[2]).toMatchObject({ author: "U3" });
+      expect(history[2]).not.toHaveProperty("authorPronouns");
+    }
+    expect(info.mock.calls.filter(([args]) => args.user === "U1")).toHaveLength(1);
+  });
+
+  it("falls back to the profile endpoint once when users.info omits pronouns", async () => {
+    const slack = new Slack("token", "cookie");
+    vi.spyOn(slack.web.users, "info").mockImplementation(async ({ user }) => ({ ok: true, user: { id: user, is_bot: user === "UBOT" } }));
+    const get = vi.spyOn(slack.web.users.profile, "get").mockResolvedValue({ ok: true, profile: { pronouns: "ze/zir", email: "not-in-context@example.com" } });
+    const [sender, pronouns] = await Promise.all([slack.userInfo("U1"), slack.userPronouns("U1")]);
+    expect(sender).toMatchObject({ pronouns: "ze/zir" });
+    expect(JSON.stringify(sender)).not.toContain("example.com");
+    expect(pronouns).toBe("ze/zir");
+    expect(await slack.userPronouns("UBOT")).toBeUndefined();
+    expect(get).toHaveBeenCalledExactlyOnceWith({ user: "U1" });
+  });
+
+  it("omits blank, multiline and overlong profile pronouns without guessing", async () => {
+    const slack = new Slack("token", "cookie");
+    const values = new Map([["U1", "  "], ["U2", "he/him\nnot profile data"], ["U3", "x".repeat(101)]]);
+    vi.spyOn(slack.web.users, "info").mockImplementation(async ({ user }) => ({ ok: true, user: { id: user, profile: { pronouns: values.get(user) } } }));
+    for (const user of values.keys()) expect(await slack.userPronouns(user)).toBeUndefined();
   });
 
   it("returns profiles without contact details and with labeled custom fields", async () => {
