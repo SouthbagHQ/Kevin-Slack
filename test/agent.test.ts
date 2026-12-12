@@ -19,7 +19,9 @@ const message: SlackMessage = { channel: "C1", ts: "10.0", user: "UBOB", text: "
 
 const setup = (...turns: ChatCompletion[]) => {
   const slack = {
-    userInfo: vi.fn(async () => ({ id: "UBOB" })),
+    userInfo: vi.fn(async (): Promise<{ id: string; pronouns?: string }> => ({ id: "UBOB", pronouns: "they/them" })),
+    userPronouns: vi.fn(async (_user: string) => "they/them"),
+    channelInfoIfVisible: vi.fn(async () => ({ id: "C1", name: "general" })),
     channelInfo: vi.fn(async () => ({ id: "C1", name: "general" })),
     history: vi.fn(async () => []),
     replies: vi.fn(async () => []),
@@ -47,6 +49,23 @@ describe("KevinAgent.respond", () => {
     expect(slack.openDm).toHaveBeenCalledWith("UMGR");
     expect(slack.post).toHaveBeenCalledWith("D9", "Bob asked.");
     expect(chat).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the sender pronouns to the reply model, and still replies if Slack cannot return a profile", async () => {
+    const { agent, slack, sent } = setup(textTurn("Noted."), textTurn("Still noted."));
+    expect(await agent.respond(message)).toMatchObject({ action: "respond" });
+    expect(sent[0]![1]).toMatchObject({ content: expect.stringContaining('"pronouns":"they/them"') });
+    slack.userInfo.mockRejectedValueOnce(new Error("profile unavailable"));
+    expect(await agent.respond(message)).toMatchObject({ action: "respond" });
+    expect(sent[1]![1]).toMatchObject({ content: expect.stringContaining("Sender profile:\nnull") });
+  });
+
+  it("shows huddle speaker pronouns once per known person, including the inviter", async () => {
+    const { agent, slack, sent } = setup(textTurn("Noted."));
+    const latest = { speaker: "Bob", speakerId: "UBOB", text: "Kevin?" };
+    await agent.voiceTurn({ channel: "C1", trigger: "addressed", invitedBy: "UINVITER", participants: [{ id: "UBOB", name: "Bob" }], transcript: [{ ...latest, secondsAgo: 1 }], latest });
+    expect(slack.userPronouns.mock.calls).toEqual([["UINVITER"], ["UBOB"]]);
+    expect(sent[0]![1]).toMatchObject({ content: expect.stringContaining('"speakerPronouns":[{"userId":"UINVITER","pronouns":"they/them"},{"userId":"UBOB","pronouns":"they/them"}]') });
   });
 
   it("treats plain text as a reply and empty text as silence", async () => {

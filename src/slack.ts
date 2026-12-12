@@ -40,6 +40,13 @@ const gatewayLog = log.child("gateway");
 const PIN_CACHE_MS = 60_000;
 const CHANNEL_CACHE_MS = 60_000;
 const USER_CACHE_MS = 5 * 60_000;
+
+// Slack profile text is optional and user-controlled. Keep only a short, single-line value.
+const profilePronouns = (value: unknown) => {
+  if (typeof value !== "string" || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(value)) return undefined;
+  const text = value.trim();
+  return text && text.length <= 100 ? text : undefined;
+};
 /** Without a reply (Slack answers every ping with a pong) for this long, the socket is presumed dead. */
 const GATEWAY_SILENCE_MS = 100_000;
 const MAX_RECONNECT_DELAY_MS = 60_000;
@@ -83,6 +90,7 @@ export class Slack {
   private names = new Expiring<string>(60 * 60_000, 5_000);
   private channels = new Expiring<Awaited<ReturnType<WebClient["conversations"]["info"]>>["channel"]>(CHANNEL_CACHE_MS);
   private users = new Expiring<Awaited<ReturnType<WebClient["users"]["info"]>>["user"]>(USER_CACHE_MS);
+  private pronouns = new Expiring<string | undefined>(USER_CACHE_MS);
   private reconnectFailures = 0;
   private lastGatewayMessage = 0;
   private images = new Map<string, ImageSource>();
@@ -214,10 +222,12 @@ export class Slack {
     return Promise.all(matches.map(async (message) => {
       const channel = message.channel?.id ?? message.channel?.name ?? "unknown";
       const images = this.imageReferences(message as SlackMessage, channel);
+      const pronouns = message.user ? await this.userPronouns(message.user) : undefined;
       return {
         channel,
         ts: message.ts,
         user: message.user ? await this.name(message.user) : message.username,
+        ...(pronouns ? { authorPronouns: pronouns } : {}),
         text: message.text,
         messageType: describeMessageType(message as SlackMessage),
         ...((message as SlackMessage).pinned_to?.includes(channel) ? { pinned: true } : {}),
@@ -359,10 +369,26 @@ export class Slack {
       realName: info?.real_name,
       displayName: info?.profile?.display_name,
       title: info?.profile?.title,
+      pronouns: await this.userPronouns(user),
       bot: info?.is_bot,
       deleted: info?.deleted,
       timezone: info?.tz,
     };
+  }
+
+  /** A user's self-described pronouns, if visible. Never guess from a name or message. */
+  async userPronouns(user: string) {
+    try {
+      const info = await this.user(user, false).catch(() => undefined);
+      if (info?.deleted || info?.is_bot || info?.is_app_user) return undefined;
+      if (typeof info?.profile?.pronouns === "string") return profilePronouns(info.profile.pronouns);
+      return await this.pronouns.get(user, async () => {
+        const { profile } = await this.web.users.profile.get({ user });
+        return profilePronouns(profile?.pronouns);
+      });
+    } catch {
+      return undefined;
+    }
   }
 
   /** The email on a Slack user's profile, when the workspace shares it. */
@@ -506,7 +532,7 @@ export class Slack {
       id: user,
       displayName: profile?.display_name || undefined,
       realName: profile?.real_name || undefined,
-      pronouns: profile?.pronouns || undefined,
+      pronouns: profilePronouns(profile?.pronouns),
       title: profile?.title || undefined,
       status: profile?.status_text || profile?.status_emoji ? {
         text: profile?.status_text || undefined,
@@ -610,10 +636,15 @@ export class Slack {
     const pinned = visible.length ? await this.pinnedTimestamps(channel) : new Set<string>();
     return Promise.all(visible.map(async (message) => {
       const images = this.imageReferences(message, channel);
+      const [author, authorPronouns] = await Promise.all([
+        this.name(message.user ?? message.bot_id),
+        message.user ? this.userPronouns(message.user) : undefined,
+      ]);
       return {
         ts: message.ts,
         authorId: message.user ?? message.bot_id,
-        author: await this.name(message.user ?? message.bot_id),
+        author,
+        ...(authorPronouns ? { authorPronouns } : {}),
         text: message.text ?? "",
         thread_ts: message.thread_ts,
         ...historyMessageType(message),
@@ -755,6 +786,14 @@ export class Slack {
         this.reconnectFailures = 0;
         try {
           const event = JSON.parse(data.toString()) as SlackMessage & { type?: string };
+          if (event.type === "user_change") {
+            const id = (event.user as unknown as { id?: unknown } | undefined)?.id;
+            if (typeof id === "string") {
+              this.users.delete(id);
+              this.names.delete(id);
+              this.pronouns.delete(id);
+            }
+          }
           for (const handler of this.eventHandlers) {
             try {
               handler(event as unknown as Record<string, unknown>);

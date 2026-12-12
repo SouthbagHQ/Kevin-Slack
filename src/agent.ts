@@ -683,7 +683,7 @@ export class KevinAgent {
     scope.info("Classifying relevance", { model: config.classifierModel, text: preview(message.text ?? "", 200) });
     const context = timer();
     const [user, channel, channelHistory, threadHistory] = await Promise.all([
-      message.user ? this.slack.userInfo(message.user) : Promise.resolve(null),
+      message.user ? this.slack.userInfo(message.user).catch(() => null) : Promise.resolve(null),
       this.slack.channelInfo(message.channel),
       this.slack.history(message.channel, 20),
       message.thread_ts ? this.slack.replies(message.channel, message.thread_ts, 30) : Promise.resolve([]),
@@ -772,7 +772,7 @@ export class KevinAgent {
     const context = timer();
     const [, user, channel, channelHistory, threadHistory, music, huddle] = await Promise.all([
       this.recall.prepare(),
-      message.user ? this.slack.userInfo(message.user) : Promise.resolve(null),
+      message.user ? this.slack.userInfo(message.user).catch(() => null) : Promise.resolve(null),
       this.slack.channelInfo(message.channel),
       // In a thread the thread is the conversation, so the channel around it needs less.
       this.slack.history(message.channel, message.thread_ts ? 8 : 15),
@@ -809,15 +809,18 @@ export class KevinAgent {
     const scope = log.with({ phase: "voice", channel: input.channel, trigger: input.trigger });
     const elapsed = timer();
     scope.info("Composing a spoken turn", { model: config.replyModel, lines: input.transcript.length });
-    const [, channel, music] = await Promise.all([
+    const speakerIds = new Set([input.invitedBy, input.latest?.speakerId, ...input.participants.map(({ id }) => id), ...input.transcript.map(({ speakerId }) => speakerId)]);
+    const [, channel, music, speakers] = await Promise.all([
       this.recall.prepare(),
       this.slack.channelInfoIfVisible(input.channel),
       this.musicContext(input.channel, scope),
+      Promise.all([...speakerIds].flatMap((userId) => userId && userId !== this.kevinId ? [this.slack.userPronouns(userId).then((pronouns) => ({ userId, pronouns }))] : [])),
     ]);
     const huddle = {
       why: VOICE_TRIGGERS[input.trigger],
       ...(input.invitedBy ? { invitedBy: input.invitedBy } : {}),
       participants: input.participants,
+      speakerPronouns: speakers.filter(({ pronouns }) => pronouns),
       latest: input.latest ?? null,
       recentSpeech: input.transcript,
     };
@@ -925,17 +928,25 @@ export class KevinAgent {
       this.slack.channelInfo(own.channel),
       this.slack.history(own.channel, 20),
       this.huddleSection(own.channel, scope),
-      Promise.all(events.map(async (event) => ({
-        what: EVENT_MEANINGS[event.kind] ?? event.kind,
-        kind: event.kind,
-        ...(event.user ? { userId: event.user, user: await this.slack.displayName(event.user) } : {}),
-        ...(event.actor ? { byUserId: event.actor, by: await this.slack.displayName(event.actor) } : {}),
-        ...(event.emoji ? { emoji: event.emoji } : {}),
-        ...(event.ts ? { messageTs: event.ts } : {}),
-        ...(event.text ? { text: preview(event.text, 300) } : {}),
-        ...(event.outcome ? { handledAutomatically: event.outcome } : {}),
-        secondsAgo: Math.round((Date.now() - event.at) / 1000),
-      }))),
+      Promise.all(events.map(async (event) => {
+        const [userPronouns, actorPronouns] = await Promise.all([
+          event.user ? this.slack.userPronouns(event.user) : undefined,
+          event.actor ? this.slack.userPronouns(event.actor) : undefined,
+        ]);
+        return {
+          what: EVENT_MEANINGS[event.kind] ?? event.kind,
+          kind: event.kind,
+          ...(event.user ? { userId: event.user, user: await this.slack.displayName(event.user) } : {}),
+          ...(event.actor ? { byUserId: event.actor, by: await this.slack.displayName(event.actor) } : {}),
+          ...(userPronouns ? { userPronouns } : {}),
+          ...(actorPronouns ? { byPronouns: actorPronouns } : {}),
+          ...(event.emoji ? { emoji: event.emoji } : {}),
+          ...(event.ts ? { messageTs: event.ts } : {}),
+          ...(event.text ? { text: preview(event.text, 300) } : {}),
+          ...(event.outcome ? { handledAutomatically: event.outcome } : {}),
+          secondsAgo: Math.round((Date.now() - event.at) / 1000),
+        };
+      })),
     ]);
     const focus = memoryFocus({
       text: happened.map(({ what, text }) => [what, text].filter(Boolean).join(": ")).join("\n"),
